@@ -7,7 +7,11 @@ const crypto = require('crypto');
 
 const W = 160, H = 100, FRAMES = 100;
 const NOISE = Number(process.env.NOISE ?? 0.10);   // 0 = clean, 0.6 = very hard
-const ROUND_LIFE_MS = 60_000;
+const ROUND_LIFE_MS = 120_000;
+const PASS_LIFE_MS = 15 * 60_000;   // time to send the form after solving
+const FORWARD_URL = process.env.FORWARD_URL || '';   // where checked messages go
+const ALLOWED = (process.env.ALLOWED_ORIGINS || 'https://genesisforge.app,https://www.genesisforge.app')
+  .split(',').map(o => o.trim().replace(/\/$/, ''));
 
 const FONT = {
   0:'01110 10001 10011 10101 11001 10001 01110', 1:'00100 01100 00100 00100 00100 00100 01110',
@@ -19,6 +23,7 @@ const FONT = {
 
 const rounds = new Map();   // id -> { answer, expires }
 const hits = new Map();     // visitor -> request times
+const passes = new Map();   // proof of a solved puzzle -> expiry
 
 function makeMask(answer) {
   const mask = new Uint8Array(W * H);
@@ -68,6 +73,7 @@ function tooMany(key, limit) {
 setInterval(() => {
   const now = Date.now();
   for (const [id, r] of rounds) if (r.expires < now) rounds.delete(id);
+  for (const [p, expires] of passes) if (expires < now) passes.delete(p);
   for (const [k, t] of hits) if (!t.some(x => now - x < 60_000)) hits.delete(k);
 }, 30_000).unref();
 
@@ -76,8 +82,41 @@ const send = (res, code, body, type = 'application/json') => {
   res.end(type === 'application/json' ? JSON.stringify(body) : body);
 };
 
+// Reads a small JSON request body, then calls done(data).
+function readJson(req, res, limit, done) {
+  let body = '';
+  req.on('data', d => { body += d; if (body.length > limit) req.destroy(); });
+  req.on('end', () => {
+    let data;
+    try { data = JSON.parse(body) || {}; } catch { return send(res, 400, { error: 'Bad request' }); }
+    done(data);
+  });
+}
+
+async function deliver(message) {
+  if (!FORWARD_URL) { console.log('Contact message (FORWARD_URL not set):', JSON.stringify(message)); return false; }
+  const r = await fetch(FORWARD_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(message),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!r.ok) throw new Error('Forwarding failed with status ' + r.status);
+  return true;
+}
+
 http.createServer((req, res) => {
   const visitor = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
+
+  // Let your own website talk to this server.
+  if (ALLOWED.includes(req.headers.origin)) {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type' });
+    return res.end();
+  }
 
   if (req.method === 'GET' && req.url === '/') {
     return send(res, 200, fs.readFileSync(path.join(__dirname, 'index.html')), 'text/html; charset=utf-8');
@@ -93,17 +132,39 @@ http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/api/guess') {
-    let body = '';
-    req.on('data', d => { body += d; if (body.length > 500) req.destroy(); });
-    req.on('end', () => {
-      let data;
-      try { data = JSON.parse(body) || {}; } catch { return send(res, 400, { error: 'Bad request' }); }
+    return readJson(req, res, 500, data => {
       const round = rounds.get(data.id);
       rounds.delete(data.id);                        // one guess per round
       if (!round || round.expires < Date.now()) return send(res, 410, { error: 'That round is over. Start a new one.' });
-      send(res, 200, { correct: String(data.guess) === round.answer, answer: round.answer });
+      const correct = String(data.guess) === round.answer;
+      let pass;
+      if (correct) { pass = crypto.randomUUID(); passes.set(pass, Date.now() + PASS_LIFE_MS); }
+      send(res, 200, { correct, answer: round.answer, pass });
     });
-    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/api/contact') {
+    if (tooMany('contact:' + visitor, 5) || tooMany('contact:everyone', 20)) return send(res, 429, { error: 'Too many messages. Wait a minute.' });
+    return readJson(req, res, 20_000, async data => {
+      const expires = passes.get(data.pass);
+      if (!expires || expires < Date.now()) return send(res, 403, { error: 'Please solve the puzzle again.' });
+      const text = (v, max) => String(v || '').trim().slice(0, max);
+      const message = {
+        name: text(data.name, 100), email: text(data.email, 200), teamSize: text(data.teamSize, 50),
+        topic: text(data.topic, 100), message: text(data.message, 4000),
+      };
+      if (!message.name || !/^\S+@\S+\.\S+$/.test(message.email) || !message.message)
+        return send(res, 400, { error: 'Please fill in your name, a valid email and a message.' });
+      passes.delete(data.pass);                      // one message per solved puzzle
+      if (text(data.website_url, 100)) return send(res, 200, { delivered: true });   // hidden trap field: a bot
+      try {
+        send(res, 200, { delivered: await deliver(message) });
+      } catch (e) {
+        console.error(e.message);
+        passes.set(data.pass, expires);              // let them try sending again
+        send(res, 502, { error: 'Could not send right now. Please try again shortly.' });
+      }
+    });
   }
 
   send(res, 404, { error: 'Not found' });
