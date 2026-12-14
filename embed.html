@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hidden Number check</title>
+<style>
+body{margin:0;background:#0b0f19;color:#e8eefc;font:14px/1.4 system-ui,sans-serif}
+main{max-width:360px;margin:0 auto;padding:10px;box-sizing:border-box}
+p{margin:0 0 8px}
+canvas{width:100%;aspect-ratio:8/5;image-rendering:pixelated;background:#04070e;border-radius:8px;display:block}
+.row{display:flex;gap:6px;margin:8px 0}
+input{flex:1;min-width:0}
+button,input{font:inherit;padding:7px 10px;border-radius:7px;border:1px solid #38d9ff;background:#111827;color:inherit}
+button:disabled,input:disabled{opacity:.4}
+</style></head><body><main>
+<p>Type the number hidden in the moving static.</p>
+<canvas id="c" width="160" height="100" role="img" aria-label="Moving static with a hidden number"></canvas>
+<div class="row"><input id="g" inputmode="numeric" maxlength="2" aria-label="The hidden number" disabled><button type="button" id="go" disabled>Verify</button><button type="button" id="next">New</button></div>
+<p id="msg" role="status">Press New if no puzzle appears.</p>
+<script>
+const $ = id => document.getElementById(id);
+const ctx = $('c').getContext('2d');
+let round = null, bits = null, frame = 0, last = 0;
+const tell = pass => window.parent.postMessage({ type: 'hidden-number-pass', pass }, '*');
+
+async function post(url, data) {
+  const r = await fetch(url, { method: 'POST', body: JSON.stringify(data || {}) });
+  const j = await r.json();
+  if (!r.ok) throw Object.assign(new Error(j.error), { status: r.status });
+  return j;
+}
+async function start(message) {
+  tell('');
+  $('next').disabled = true; $('go').disabled = true; $('msg').textContent = 'Loading...';
+  try {
+    round = await post('/api/round');
+    bits = Uint8Array.from(atob(round.frames), c => c.charCodeAt(0));
+    frame = 0; $('g').value = ''; $('g').disabled = false; $('go').disabled = false;
+    $('msg').textContent = message || 'Watch the static.';
+  } catch (e) { $('msg').textContent = e.message; }
+  $('next').disabled = false;
+}
+async function check() {
+  if ($('go').disabled || $('g').value.trim().length !== 2) return;
+  $('go').disabled = true;
+  try {
+    const j = await post('/api/guess', { id: round.id, guess: $('g').value.trim() });
+    if (!j.correct) return start('Not quite. Here is a new one.');
+    $('g').disabled = true; $('msg').textContent = 'Verified ✓';
+    tell(j.pass);
+  } catch (e) {
+    if (e.status === 410) return start(e.message);
+    $('msg').textContent = e.message; $('go').disabled = false;
+  }
+}
+$('next').onclick = () => start();
+$('go').onclick = check;
+$('g').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); check(); } };
+new IntersectionObserver((entries, watcher) => {
+  if (!entries.some(e => e.isIntersecting)) return;
+  watcher.disconnect(); if (!round) start();
+}).observe($('c'));
+function loop(t) {
+  if (bits && t - last >= 50) {
+    last = t;
+    const size = round.w * round.h, img = ctx.createImageData(round.w, round.h);
+    for (let k = 0; k < size; k++) {
+      const b = frame * size + k, v = (bits[b >> 3] >> (b & 7) & 1) * 230;
+      img.data.set([v, v, v, 255], k * 4);
+    }
+    ctx.putImageData(img, 0, 0);
+    frame = (frame + 1) % round.count;
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script></main></body></html>

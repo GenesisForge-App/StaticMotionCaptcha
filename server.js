@@ -122,6 +122,19 @@ http.createServer((req, res) => {
     return send(res, 200, fs.readFileSync(path.join(__dirname, 'index.html')), 'text/html; charset=utf-8');
   }
 
+  if (req.method === 'GET' && req.url.split('?')[0] === '/embed') {
+    return send(res, 200, fs.readFileSync(path.join(__dirname, 'embed.html')), 'text/html; charset=utf-8');
+  }
+
+  // Other websites' servers call this to confirm a visitor solved the puzzle. Each pass works once.
+  if (req.method === 'POST' && req.url === '/api/verify') {
+    return readJson(req, res, 500, data => {
+      const expires = passes.get(data.pass);
+      passes.delete(data.pass);
+      send(res, 200, { success: Boolean(expires && expires > Date.now()) });
+    });
+  }
+
   if (req.method === 'POST' && req.url === '/api/round') {
     // Per-visitor limit, plus an overall one to protect the monthly data allowance.
     if (tooMany(visitor, 10) || tooMany('everyone', 60)) return send(res, 429, { error: 'Too many rounds. Wait a minute.' });
