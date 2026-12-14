@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hidden Number</title>
+<style>
+body{margin:0;background:#0b0f19;color:#e8eefc;font:16px/1.5 system-ui,sans-serif;display:flex;justify-content:center}
+main{width:min(640px,100%);padding:20px;box-sizing:border-box}
+canvas{width:100%;aspect-ratio:8/5;image-rendering:pixelated;border:1px solid #263248;border-radius:8px;display:block}
+button,input{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid #38d9ff;background:#111827;color:inherit}
+button:disabled{opacity:.4}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+</style></head><body><main>
+<h1>Hidden number</h1>
+<p>A two-digit number is hidden in the static. It shows only while it moves. One guess per round, within 60 seconds.</p>
+<canvas id="c" width="160" height="100"></canvas>
+<div class="row"><button id="next">New round</button></div>
+<form class="row" id="f"><input id="g" inputmode="numeric" maxlength="2" placeholder="Your guess" aria-label="Your guess"><button id="go" disabled>Check</button></form>
+<p id="msg" role="status">Press New round to start.</p>
+<script>
+const $ = id => document.getElementById(id);
+const ctx = $('c').getContext('2d');
+let round = null, bits = null, frame = 0, last = 0;
+
+async function post(url, data) {
+  const r = await fetch(url, { method: 'POST', body: JSON.stringify(data || {}) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error);
+  return j;
+}
+$('next').onclick = async () => {
+  $('next').disabled = true; $('msg').textContent = 'Loading...';
+  try {
+    round = await post('/api/round');
+    bits = Uint8Array.from(atob(round.frames), c => c.charCodeAt(0));
+    frame = 0; $('g').value = ''; $('go').disabled = false; $('msg').textContent = 'Watch.'; $('g').focus();
+  } catch (e) { $('msg').textContent = e.message; }
+  $('next').disabled = false;
+};
+$('f').onsubmit = async e => {
+  e.preventDefault();
+  if ($('go').disabled || !$('g').value) return;
+  $('go').disabled = true;
+  try {
+    const j = await post('/api/guess', { id: round.id, guess: $('g').value });
+    $('msg').textContent = j.correct ? 'Correct!' : 'Not this time. It was ' + j.answer + '.';
+  } catch (err) { $('msg').textContent = err.message; }
+};
+function loop(t) {
+  if (bits && t - last >= 50) {
+    last = t;
+    const size = round.w * round.h, img = ctx.createImageData(round.w, round.h);
+    for (let k = 0; k < size; k++) {
+      const b = frame * size + k, v = (bits[b >> 3] >> (b & 7) & 1) * 230;
+      img.data.set([v, v, v, 255], k * 4);
+    }
+    ctx.putImageData(img, 0, 0);
+    frame = (frame + 1) % round.count;
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script></main></body></html>
